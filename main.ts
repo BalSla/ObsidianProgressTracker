@@ -46,12 +46,23 @@ function resolveVaultPath(root: string, filePath: string): string | undefined {
     return abs;
 }
 
+function getListTrackingInputs(lines: string[]): string[] {
+    return lines.flatMap((line, index) => {
+        const match = /^(\s*)-\s(.*)$/.exec(line);
+        if (!match) return [];
+        const links = Array.from(match[2].matchAll(/\[\[([^\]]+)\]\]/g), link => link[1].split('|')[0].trim());
+        return [JSON.stringify([index, match[1].length, links])];
+    });
+}
+
 export default class ProgressTrackerLablePlugin extends Plugin {
     settings!: ProgressTrackerLableSettings;
     private fileStates: Map<string, Map<number, boolean>> = new Map();
     private skipModify = false;
     // Plugin-level cache: only the active page's ParsedTaskInfo[]
     private pageTasksCache: ParsedTaskInfo[] | null = null;
+    private pageListInputs: string[] | null = null;
+    private pageIgnored: boolean | null = null;
     private lastOpenedFilePath: string | null = null;
 
     async onload() {
@@ -225,10 +236,16 @@ export default class ProgressTrackerLablePlugin extends Plugin {
     // Remove related data from pageTasksCache when file is deleted
     private handleFileDelete(file: TFile) {
         this.pageTasksCache = null;
+        this.pageListInputs = null;
+        this.pageIgnored = null;
     }
 
     // Called when a file/leaf is opened
     private async handleFileOpen(file: TFile | null) {
+        this.lastOpenedFilePath = file?.path ?? null;
+        this.pageTasksCache = null;
+        this.pageListInputs = null;
+        this.pageIgnored = null;
         if (!file) return;
         // Read file content and parse tasks for this page
         let vaultRoot = '';
@@ -240,21 +257,16 @@ export default class ProgressTrackerLablePlugin extends Plugin {
         if (!absPath) return;
         try {
             const content = await this.app.vault.read(file);
-            // Exit if page is tagged with ignoreTag
-            if (containsTag(content, this.settings.ignoreTag)) {
-                return;
-            }
             const lines = content.split(/\r?\n/);
             const dir = path.dirname(absPath);
             const tasks = parseTasks(lines, dir, undefined, undefined, false);
-            if (!tasks || tasks.length === 0) {
-                return;
-            }
+            if (this.lastOpenedFilePath !== file.path) return;
             this.pageTasksCache = tasks;
+            this.pageListInputs = getListTrackingInputs(lines);
+            this.pageIgnored = containsTag(content, this.settings.ignoreTag);
         } catch (e) {
             console.error('[ProgressTracker] Failed to parse tasks for file', file.path, e);
         }
-        this.lastOpenedFilePath = file ? file.path : null;
     }
 
     private createLivePreviewExtension(): Extension {
@@ -401,22 +413,19 @@ export default class ProgressTrackerLablePlugin extends Plugin {
         root = typeof adapter.getBasePath === 'function'
             ? adapter.getBasePath()
             : '';
-        // Exit if page is tagged with ignoreTag or contains no tasks
         try {
             const content = await this.app.vault.read(file);
-            if (containsTag(content, this.settings.ignoreTag)) {
-                return;
-            }
             const lines = content.split(/\r?\n/);
             const dir = path.dirname(resolveVaultPath(root, modifiedPath) ?? '');
             const actualTasks = parseTasks(lines, dir, undefined, undefined, false);
-            if (!actualTasks || actualTasks.length === 0) {
-                return;
-            }
+            const listInputs = getListTrackingInputs(lines);
+            const ignored = containsTag(content, this.settings.ignoreTag);
             const cached = this.pageTasksCache;
             if (
                 this.lastOpenedFilePath === modifiedPath &&
-                !haveTaskTrackingInputsChanged(cached, actualTasks)
+                !haveTaskTrackingInputsChanged(cached, actualTasks) &&
+                this.pageIgnored === ignored &&
+                JSON.stringify(this.pageListInputs) === JSON.stringify(listInputs)
             ) {
                 this.pageTasksCache = actualTasks;
                 return;
@@ -440,7 +449,8 @@ export default class ProgressTrackerLablePlugin extends Plugin {
                 const linkedFile = this.app.metadataCache.getFirstLinkpathDest?.(linkPath, sourceVaultPath);
                 return linkedFile?.path;
             });
-            const result = updateParentStatuses(
+            const ignored = containsTag(content, this.settings.ignoreTag);
+            const result = ignored ? { content, state: new Map<number, boolean>() } : updateParentStatuses(
                 content,
                 prev,
                 filePath,
@@ -454,7 +464,7 @@ export default class ProgressTrackerLablePlugin extends Plugin {
                 this.skipModify = true;
                 await this.app.vault.modify(abstract, result.content);
             }
-            if (this.lastOpenedFilePath === filePath && !containsTag(result.content, this.settings.ignoreTag)) {
+            if (this.lastOpenedFilePath === filePath) {
                 const cachePath = resolveVaultPath(root, filePath);
                 const currentTasks = parseTasks(
                     result.content.split(/\r?\n/),
@@ -463,7 +473,9 @@ export default class ProgressTrackerLablePlugin extends Plugin {
                     undefined,
                     false
                 );
-                this.pageTasksCache = currentTasks.length > 0 ? currentTasks : null;
+                this.pageTasksCache = currentTasks;
+                this.pageListInputs = getListTrackingInputs(result.content.split(/\r?\n/));
+                this.pageIgnored = ignored;
             }
         } catch (e) {
             console.error(e);
@@ -478,8 +490,40 @@ export default class ProgressTrackerLablePlugin extends Plugin {
 
         const backlinks = findBacklinkSources(this.app, filePath);
         for (const source of backlinks) {
-            console.log('[ProgressTracker] Updating backlinks for source', source);
-            await this.updateFileAndBacklinks(source, visited, root);
+            if (visited.has(source)) continue;
+            const sourceFile = this.app.vault.getAbstractFileByPath(source);
+            if (!(sourceFile instanceof TFile)) continue;
+            let sourceContent: string;
+            try {
+                sourceContent = await this.app.vault.read(sourceFile);
+            } catch (e) {
+                console.error('[ProgressTracker] Failed to read backlink source', source, e);
+                continue;
+            }
+            const sourcePath = resolveVaultPath(root, source);
+            const targetPath = resolveVaultPath(root, filePath);
+            if (!sourcePath || !targetPath) continue;
+            const builder = new TaskTreeBuilder(root, this.settings.ignoreTag, (linkPath, currentPath) =>
+                this.app.metadataCache.getFirstLinkpathDest?.(linkPath, path.relative(root, currentPath))?.path
+            );
+            const dependsOnTarget = !containsTag(sourceContent, this.settings.ignoreTag) &&
+                sourceContent.split(/\r?\n/).some(line => {
+                    const match = /^\s*-\s(.*)$/.exec(line);
+                    if (!match) return false;
+                    return Array.from(match[1].matchAll(/\[\[([^\]]+)\]\]/g)).some(link => {
+                        const linkPath = link[1].split('|')[0].trim();
+                        return linkPath && builder.resolveLinkPath(linkPath, sourcePath) === targetPath;
+                    });
+                });
+            if (dependsOnTarget) {
+                await this.updateFileAndBacklinks(source, visited, root);
+            } else {
+                for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+                    if (leaf.view instanceof MarkdownView && leaf.view.file?.path === source) {
+                        leaf.view.previewMode.rerender(true);
+                    }
+                }
+            }
         }
     }
 
