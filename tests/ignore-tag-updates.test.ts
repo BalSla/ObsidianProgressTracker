@@ -18,7 +18,9 @@ describe('cross-note ignore-tag updates', () => {
 
   function write(name: string, content: string): TFile {
     fs.writeFileSync(path.join(root, name), content);
-    return new TFile(name);
+    const file = new TFile();
+    file.path = name;
+    return file;
   }
 
   beforeEach(() => {
